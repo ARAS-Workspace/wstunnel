@@ -258,12 +258,11 @@ fn build_client_config(config: &WstunnelConfig) -> Result<Client, String> {
             .unwrap_or_else(|_| HeaderValue::from_static(""))
     });
 
-    // WebSocket ping frequency — matches CLI default of 30s
-    let websocket_ping_frequency = match config.websocket_ping_frequency_secs {
-        Some(0) => None,                           // 0 = disabled
-        Some(s) => Some(Duration::from_secs(s as u64)),
-        None => Some(Duration::from_secs(30)),     // default like CLI
-    };
+    // WebSocket ping frequency. The core reads an unset value as its 30s default
+    // and a zero duration as "no ping", so 0 has to reach it as zero.
+    let websocket_ping_frequency = config
+        .websocket_ping_frequency_secs
+        .map(|s| Duration::from_secs(s as u64));
 
     // HTTP headers
     let http_headers: Vec<(HeaderName, HeaderValue)> = config.http_headers.iter()
