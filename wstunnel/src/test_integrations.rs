@@ -18,6 +18,8 @@ use scopeguard::defer;
 use serial_test::serial;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::pin;
@@ -243,3 +245,56 @@ async fn test_udp_tunnel(
 //    client.read_buf(&mut buf).await.unwrap();
 //    assert_eq!(&buf[..6], b"world!");
 //}
+
+/// A server that refuses the upgrade request leaves the datagram of the UDP peer unread,
+/// and the listener hands the same peer out again at once. The client waits between
+/// those attempts.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[serial]
+async fn test_udp_tunnel_waits_between_refused_attempts(
+    #[future] client_ws: WsClient,
+    server_no_tls: WsServer,
+    dns_resolver: DnsResolver,
+) {
+    // No restriction allows a tunnel, so the server answers every upgrade request with 400
+    let server_h = tokio::spawn(server_no_tls.serve(RestrictionsRules { restrictions: vec![] }));
+    defer! { server_h.abort(); };
+
+    let client_ws = client_ws.await;
+
+    let handed_out = Arc::new(AtomicUsize::new(0));
+    let listener = UdpTunnelListener::new(TUNNEL_LISTEN.0, (ENDPOINT_LISTEN.1, ENDPOINT_LISTEN.0.port()), None)
+        .await
+        .unwrap()
+        .inspect({
+            let handed_out = handed_out.clone();
+            move |_| {
+                handed_out.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    tokio::spawn(async move {
+        client_ws.run_tunnel(listener).await.unwrap();
+    });
+
+    let mut client = protocols::udp::connect(
+        &TUNNEL_LISTEN.1,
+        TUNNEL_LISTEN.0.port(),
+        Duration::from_secs(10),
+        SoMark::new(None),
+        &dns_resolver,
+    )
+    .await
+    .unwrap();
+    client.write_all(b"Hello").await.unwrap();
+
+    // The peer is handed out for the first attempt, again right after that attempt fails,
+    // and again after the second attempt at 1s. The fourth time is due at 3s.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let handed_out = handed_out.load(Ordering::Relaxed);
+    assert!(
+        (2..=4).contains(&handed_out),
+        "the peer was handed out {handed_out} times in 2.5s"
+    );
+}
