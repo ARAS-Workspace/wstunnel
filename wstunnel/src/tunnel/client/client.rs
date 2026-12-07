@@ -1,6 +1,5 @@
 use crate::executor::{DefaultTokioExecutor, TokioExecutorRef};
 use crate::tunnel;
-use crate::tunnel::RemoteAddr;
 use crate::tunnel::client::WsClientConfig;
 use crate::tunnel::client::cnx_pool::WsConnection;
 use crate::tunnel::connectors::TunnelConnector;
@@ -8,25 +7,36 @@ use crate::tunnel::listeners::TunnelListener;
 use crate::tunnel::tls_reloader::TlsReloader;
 use crate::tunnel::transport::io::{TunnelReader, TunnelWriter};
 use crate::tunnel::transport::{TransportScheme, jwt_token_to_tunnel};
+use crate::tunnel::{LocalProtocol, RemoteAddr};
 use anyhow::Context;
 use futures_util::pin_mut;
 use hyper::header::COOKIE;
 use log::debug;
 use std::cmp::min;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
-use tracing::{Instrument, Level, Span, error, event, span};
+use tracing::{Instrument, Level, Span, error, event, span, warn};
 use url::Host;
 use uuid::Uuid;
+
+/// Longest wait between two attempts to open the tunnel of a UDP peer.
+const UDP_TUNNEL_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+
+fn is_udp_peer(protocol: &LocalProtocol) -> bool {
+    matches!(protocol, LocalProtocol::Udp { .. } | LocalProtocol::TProxyUdp { .. })
+}
 
 #[derive(Clone)]
 pub struct WsClient<E: TokioExecutorRef = DefaultTokioExecutor> {
     pub config: Arc<WsClientConfig>,
     pub cnx_pool: bb8::Pool<WsConnection>,
     reverse_tunnel_connection_retry_max_backoff: Duration,
+    // Attempts in a row that failed to open the tunnel of a UDP peer
+    udp_failed_opens: Arc<AtomicU32>,
     _tls_reloader: Arc<TlsReloader>,
     pub(crate) executor: E,
 }
@@ -55,6 +65,7 @@ impl<E: TokioExecutorRef> WsClient<E> {
             config,
             cnx_pool,
             reverse_tunnel_connection_retry_max_backoff,
+            udp_failed_opens: Arc::new(AtomicU32::new(0)),
             _tls_reloader: Arc::new(tls_reloader),
             executor,
         })
@@ -70,17 +81,49 @@ impl<E: TokioExecutorRef> WsClient<E> {
         R: AsyncRead + Send + 'static,
         W: AsyncWrite + Send + 'static,
     {
+        // A UDP peer whose tunnel could not be opened is handed out again by its listener at
+        // once, because its datagram is still unread. Wait before such an attempt, longer
+        // after each failure in a row.
+        let is_udp = is_udp_peer(&remote_cfg.protocol);
+        if is_udp {
+            let failed = self.udp_failed_opens.load(Ordering::Relaxed);
+            if failed > 0 {
+                let delay = min(
+                    Duration::from_secs(1) * 2u32.saturating_pow(failed - 1),
+                    UDP_TUNNEL_RETRY_MAX_DELAY,
+                );
+                warn!("Retrying to open the tunnel in {delay:?}, failed attempts in a row: {failed}");
+                tokio::time::sleep(delay).await;
+            }
+        }
+
         // Connect to server with the correct protocol
-        let (ws_rx, ws_tx, response) = match self.config.remote_addr.scheme() {
+        let connected = match self.config.remote_addr.scheme() {
             TransportScheme::Ws | TransportScheme::Wss => {
                 tunnel::transport::websocket::connect(request_id, self, remote_cfg)
                     .await
-                    .map(|(r, w, response)| (TunnelReader::Websocket(r), TunnelWriter::Websocket(w), response))?
+                    .map(|(r, w, response)| (TunnelReader::Websocket(r), TunnelWriter::Websocket(w), response))
             }
             TransportScheme::Http | TransportScheme::Https => {
                 tunnel::transport::http2::connect(request_id, self, remote_cfg)
                     .await
-                    .map(|(r, w, response)| (TunnelReader::Http2(r), TunnelWriter::Http2(w), response))?
+                    .map(|(r, w, response)| (TunnelReader::Http2(r), TunnelWriter::Http2(w), response))
+            }
+        };
+
+        let (ws_rx, ws_tx, response) = match connected {
+            Ok(tunnel) => {
+                if is_udp {
+                    self.udp_failed_opens.store(0, Ordering::Relaxed);
+                }
+                tunnel
+            }
+            Err(err) => {
+                // Counted while the local stream is still held, so the attempt that follows sees it
+                if is_udp {
+                    self.udp_failed_opens.fetch_add(1, Ordering::Relaxed);
+                }
+                return Err(err);
             }
         };
 
@@ -120,6 +163,7 @@ impl<E: TokioExecutorRef> WsClient<E> {
                 id = request_id.to_string(),
                 remote = format!("{}:{}", remote_addr.host, remote_addr.port)
             );
+            let is_udp = is_udp_peer(&remote_addr.protocol);
             let client = self.clone();
             let tunnel = async move {
                 let _ = client
@@ -130,6 +174,11 @@ impl<E: TokioExecutorRef> WsClient<E> {
             .instrument(span);
 
             self.executor.spawn(tunnel);
+            if is_udp {
+                // While the client is being stopped the executor drops the tunnel it is given, and
+                // a UDP peer dropped unread is handed out again at once. Let the stop reach this loop.
+                tokio::task::yield_now().await;
+            }
         }
 
         Ok(())
