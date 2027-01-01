@@ -386,3 +386,160 @@ async fn test_client_that_verifies_refuses_an_untrusted_server() {
         );
     }
 }
+
+/// On Apple targets a client that verifies accepts a server whose chain leads to a root it
+/// trusts, and refuses a server that differs from that one in a single thing: the name, the
+/// key, the intermediate, or the validity of the leaf. Each claim is made over TLS 1.3 and
+/// over TLS 1.2. The test issues the chain itself and names its root to the verifier, because
+/// a test cannot add a root to the system's store.
+#[cfg(target_vendor = "apple")]
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[serial]
+async fn test_client_that_verifies_follows_the_chain_to_a_trusted_root() {
+    use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose};
+    use rcgen::{IsCa, Issuer, KeyPair, KeyUsagePurpose};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::client::TlsStream;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
+    use tokio_rustls::rustls::sign::CertifiedKey;
+    use tokio_rustls::rustls::version::{TLS12, TLS13};
+    use tokio_rustls::rustls::{ServerConfig, SupportedProtocolVersion};
+
+    /// Shows the chain and signs with the key it was given, whether or not they belong together
+    #[derive(Debug)]
+    struct AsGiven(Arc<CertifiedKey>);
+
+    impl ResolvesServerCert for AsGiven {
+        fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+    }
+
+    async fn serve(
+        version: &'static SupportedProtocolVersion,
+        chain: Vec<CertificateDer<'static>>,
+        key: &KeyPair,
+    ) -> SocketAddr {
+        let builder = ServerConfig::builder_with_protocol_versions(&[version]);
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialized_der().to_vec()));
+        let key = builder.crypto_provider().key_provider.load_private_key(key).unwrap();
+        let config = builder
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(AsGiven(Arc::new(CertifiedKey::new(chain, key)))));
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    // Keeps the connection open until the client goes away
+                    if let Ok(mut stream) = acceptor.accept(stream).await {
+                        let _ = stream.read_to_end(&mut Vec::new()).await;
+                    }
+                });
+            }
+        });
+        server
+    }
+
+    async fn handshake(name: &'static str, server: SocketAddr) -> std::io::Result<TlsStream<TcpStream>> {
+        let connector = protocols::tls::tls_connector(true, vec![], true, None, None, None).unwrap();
+        let stream = TcpStream::connect(server).await.unwrap();
+        connector.connect(ServerName::try_from(name).unwrap(), stream).await
+    }
+
+    // A root, an intermediate signed by it, and two leaves for localhost signed by the
+    // intermediate: one that is valid now and one whose validity ended yesterday
+    let now = rcgen::date_time_ymd(1970, 1, 1) + SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let day = Duration::from_secs(24 * 60 * 60);
+    let authority = |name: &str| {
+        let mut params = CertificateParams::default();
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        params.not_before = now - day;
+        params.not_after = now + 30 * day;
+        params
+    };
+    let leaf = |not_before, not_after| {
+        let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.not_before = not_before;
+        params.not_after = not_after;
+        params
+    };
+    let root_key = KeyPair::generate().unwrap();
+    let intermediate_key = KeyPair::generate().unwrap();
+    let leaf_key = KeyPair::generate().unwrap();
+    let another_key = KeyPair::generate().unwrap();
+
+    let root_params = authority("test root");
+    let root = root_params.self_signed(&root_key).unwrap().der().clone();
+    let intermediate_params = authority("test intermediate");
+    let intermediate = intermediate_params
+        .signed_by(&intermediate_key, &Issuer::from_params(&root_params, &root_key))
+        .unwrap()
+        .der()
+        .clone();
+    let issuer = Issuer::from_params(&intermediate_params, &intermediate_key);
+    let current = leaf(now - day, now + 30 * day)
+        .signed_by(&leaf_key, &issuer)
+        .unwrap()
+        .der()
+        .clone();
+    let expired = leaf(now - 10 * day, now - day)
+        .signed_by(&leaf_key, &issuer)
+        .unwrap()
+        .der()
+        .clone();
+
+    *protocols::tls::TEST_ROOT.lock().unwrap() = Some(root);
+    defer! { *protocols::tls::TEST_ROOT.lock().unwrap() = None; };
+
+    // Every claim is checked before the test fails, so one run names all that do not hold
+    let mut broken = Vec::new();
+    for (version, label) in [(&TLS13, "TLS 1.3"), (&TLS12, "TLS 1.2")] {
+        let whole = serve(version, vec![current.clone(), intermediate.clone()], &leaf_key).await;
+        let without_key = serve(version, vec![current.clone(), intermediate.clone()], &another_key).await;
+        let without_intermediate = serve(version, vec![current.clone()], &leaf_key).await;
+        let past_validity = serve(version, vec![expired.clone(), intermediate.clone()], &leaf_key).await;
+
+        let claims = [
+            (
+                handshake("localhost", whole).await.is_ok(),
+                "a chain that leads to the root is accepted",
+            ),
+            (
+                handshake("other.test", whole).await.is_err(),
+                "the leaf has to carry the name the client asks for",
+            ),
+            (
+                handshake("localhost", without_key).await.is_err(),
+                "the server has to hold the key of its leaf",
+            ),
+            (
+                handshake("localhost", without_intermediate).await.is_err(),
+                "the server has to send the intermediate",
+            ),
+            (
+                handshake("localhost", past_validity).await.is_err(),
+                "the leaf has to be within its validity",
+            ),
+        ];
+        for (holds, claim) in claims {
+            if !holds {
+                broken.push(format!("{label}: {claim}"));
+            }
+        }
+    }
+    assert!(broken.is_empty(), "claims that do not hold: {broken:#?}");
+}
