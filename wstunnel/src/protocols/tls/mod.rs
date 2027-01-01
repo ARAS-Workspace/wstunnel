@@ -1,6 +1,8 @@
 mod server;
 mod utils;
 
+#[cfg(all(test, target_vendor = "apple"))]
+pub(crate) use server::TEST_ROOT;
 pub use server::connect;
 pub use server::load_certificates_from_pem;
 pub use server::load_private_key_from_file;
