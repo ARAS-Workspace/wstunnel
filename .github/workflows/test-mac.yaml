@@ -1,0 +1,42 @@
+name: Test macOS
+
+# Runs the tests on every push to the apple branch: the tunnel and UDP
+# tests of the core, as the local runs do, and the tests of the FFI.
+# The release workflows are tag-triggered and stay as they are.
+
+on:
+  push:
+    branches: [ "apple" ]
+
+env:
+  RUST_VERSION: "1.93.0"
+
+jobs:
+  test:
+    name: Core and FFI tests
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: apple-test
+
+      - name: Test the core
+        run: |
+          cargo test --locked -p wstunnel --no-default-features --features ring -- test_integrations:: protocols::udp::
+
+      - name: Test the FFI
+        run: cargo test --locked -p wstunnel-apple
