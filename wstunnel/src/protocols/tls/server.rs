@@ -124,6 +124,12 @@ impl ServerCertVerifier for SystemTrustVerifier {
                 .map_err(|err| refused(err.to_string()))?;
         }
 
+        #[cfg(test)]
+        if let Some(root) = TEST_ROOT.lock().unwrap().as_ref() {
+            let root = SecCertificate::from_der(root.as_ref()).unwrap();
+            trust.set_anchor_certificates(&[root]).unwrap();
+        }
+
         trust
             .evaluate_with_error()
             .map_err(|err| refused(format!("{err}: {}", err.code())))?;
@@ -152,6 +158,11 @@ impl ServerCertVerifier for SystemTrustVerifier {
         self.provider.signature_verification_algorithms.supported_schemes()
     }
 }
+
+/// The root of a chain that a test issued itself. A test cannot add a root to the system's
+/// store, so in test builds the evaluation takes this root as its anchor while it is set.
+#[cfg(all(test, target_vendor = "apple"))]
+pub(crate) static TEST_ROOT: std::sync::Mutex<Option<CertificateDer<'static>>> = std::sync::Mutex::new(None);
 
 pub fn load_certificates_from_pem(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     info!("Loading tls certificate from {:?}", path);
