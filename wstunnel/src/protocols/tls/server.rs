@@ -71,6 +71,88 @@ impl ServerCertVerifier for NullVerifier {
     }
 }
 
+/// Verifies the server with the trust evaluation of the Apple system it runs on.
+///
+/// The evaluation is kept off the network. Left to itself the system fetches a missing
+/// intermediate, and may ask about revocation, while the caller waits. The client runs
+/// inside VPN extensions: the caller is one of its few worker threads, and the routes of
+/// the very tunnel this connection carries are already in place. A server therefore has
+/// to send its whole chain.
+#[cfg(target_vendor = "apple")]
+#[derive(Debug)]
+struct SystemTrustVerifier {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+#[cfg(target_vendor = "apple")]
+impl ServerCertVerifier for SystemTrustVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        use security_framework::certificate::SecCertificate;
+        use security_framework::policy::SecPolicy;
+        use security_framework::secure_transport::SslProtocolSide;
+        use security_framework::trust::SecTrust;
+        use tokio_rustls::rustls::{CertificateError, OtherError};
+
+        let refused = |reason: String| {
+            Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::from(Box::from(reason)))))
+        };
+
+        // The certificate being verified goes first, as the system asks
+        let certificates = std::iter::once(end_entity)
+            .chain(intermediates)
+            .map(|certificate| SecCertificate::from_der(certificate.as_ref()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
+
+        // The policy of a TLS client: the chain has to be trusted and the leaf has to carry this name
+        let policy = SecPolicy::create_ssl(SslProtocolSide::SERVER, Some(&server_name.to_str()));
+        let mut trust = SecTrust::create_with_certificates(&certificates, &[policy])
+            .map_err(|err| Error::General(err.to_string()))?;
+        trust
+            .set_network_fetch_allowed(false)
+            .map_err(|err| Error::General(err.to_string()))?;
+        if !ocsp_response.is_empty() {
+            trust
+                .set_trust_ocsp_response(std::iter::once(ocsp_response))
+                .map_err(|err| refused(err.to_string()))?;
+        }
+
+        trust
+            .evaluate_with_error()
+            .map_err(|err| refused(format!("{err}: {}", err.code())))?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
 pub fn load_certificates_from_pem(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
     info!("Loading tls certificate from {:?}", path);
 
@@ -148,6 +230,16 @@ pub fn tls_connector(
     // To bypass certificate verification
     if !tls_verify_certificate {
         config.dangerous().set_certificate_verifier(Arc::new(NullVerifier));
+    }
+
+    // iOS keeps no certificate files for rustls_native_certs to read, so the root store above
+    // is empty there. On Apple targets the system's own trust evaluation verifies the server.
+    #[cfg(target_vendor = "apple")]
+    if tls_verify_certificate {
+        let provider = config.crypto_provider().clone();
+        config
+            .dangerous()
+            .set_certificate_verifier(Arc::new(SystemTrustVerifier { provider }));
     }
 
     config.alpn_protocols = alpn_protocols;

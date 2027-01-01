@@ -4481,6 +4481,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pemfile",
  "scopeguard",
+ "security-framework",
  "serde",
  "serde_regex",
  "serde_yaml",
