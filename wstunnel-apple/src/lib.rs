@@ -887,3 +887,25 @@ pub extern "C" fn wstunnel_client_get_last_error() -> *const c_char {
 pub extern "C" fn wstunnel_get_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Certificate verification is off until the caller turns it on, as in wstunnel-cli.
+    /// The setting is read from the client that the core is started with.
+    #[test]
+    fn tls_verification_is_off_until_it_is_set() {
+        let config = wstunnel_config_new();
+        assert_eq!(wstunnel_config_set_remote_url(config, c"wss://localhost".as_ptr()), WS_OK);
+
+        let client = build_client_config(unsafe { &*config }).unwrap();
+        assert!(!client.tls_verify_certificate, "a new config does not verify");
+
+        assert_eq!(wstunnel_config_set_tls_verify(config, true), WS_OK);
+        let client = build_client_config(unsafe { &*config }).unwrap();
+        assert!(client.tls_verify_certificate, "a config that was told to verify does");
+
+        wstunnel_config_free(config);
+    }
+}
