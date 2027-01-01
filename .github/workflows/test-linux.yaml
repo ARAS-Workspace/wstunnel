@@ -1,0 +1,45 @@
+name: Test Linux
+
+# Runs on every push to the linux branch: the tunnel and UDP tests of
+# the core, as the local runs do, and a check of the binary the release
+# builds. The tests build with ring. With the default features a test
+# build holds two rustls providers, because a dev-dependency brings ring
+# in next to aws-lc-rs, and a TLS client cannot pick one of them.
+# The release workflow is tag-triggered and stays as it is.
+
+on:
+  push:
+    branches: [ "linux" ]
+
+env:
+  RUST_VERSION: "1.93.0"
+
+jobs:
+  test:
+    name: Core tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+        with:
+          key: linux-test
+
+      - name: Test the core
+        run: |
+          cargo test --locked -p wstunnel --no-default-features --features ring -- test_integrations:: protocols::udp::
+
+      - name: Check the release binary
+        run: cargo check --locked --features=jemalloc --bin wstunnel
