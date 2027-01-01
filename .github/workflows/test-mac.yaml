@@ -2,6 +2,8 @@ name: Test macOS
 
 # Runs the tests on every push to the apple branch: the tunnel and UDP
 # tests of the core, as the local runs do, and the tests of the FFI.
+# A second job adds a throwaway root to the system's store of its
+# runner and runs the one test that needs it, before and after.
 # The release workflows are tag-triggered and stay as they are.
 
 on:
@@ -40,3 +42,69 @@ jobs:
 
       - name: Test the FFI
         run: cargo test --locked -p wstunnel-apple
+
+  system-trust:
+    name: Test with a root the system trusts
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: apple-test
+
+      - name: Make a root and a leaf for localhost
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/trust"
+          cd "$RUNNER_TEMP/trust"
+          cat > openssl.cnf <<'CONF'
+          [ req ]
+          distinguished_name = name
+          [ name ]
+          [ root ]
+          basicConstraints = critical, CA:TRUE
+          keyUsage = critical, keyCertSign
+          [ leaf ]
+          basicConstraints = critical, CA:FALSE
+          keyUsage = critical, digitalSignature
+          extendedKeyUsage = serverAuth
+          subjectAltName = DNS:localhost
+          CONF
+          /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 30 -config openssl.cnf -extensions root -subj "/CN=wstunnel test root" -keyout root.key -out root.pem
+          /usr/bin/openssl req -new -newkey rsa:2048 -nodes -config openssl.cnf -subj "/CN=localhost" -keyout leaf.key -out leaf.csr
+          /usr/bin/openssl x509 -req -in leaf.csr -CA root.pem -CAkey root.key -CAcreateserial -days 30 -extfile openssl.cnf -extensions leaf -out leaf.pem
+          echo "WSTUNNEL_TEST_CHAIN=$RUNNER_TEMP/trust/leaf.pem" >> "$GITHUB_ENV"
+          echo "WSTUNNEL_TEST_KEY=$RUNNER_TEMP/trust/leaf.key" >> "$GITHUB_ENV"
+
+      - name: Prove the client refuses the server while the system does not trust the root
+        env:
+          WSTUNNEL_TEST_SYSTEM_TRUSTS: "no"
+        run: |
+          set -euo pipefail
+          cargo test --locked -p wstunnel --no-default-features --features ring -- --ignored --exact test_integrations::test_client_that_verifies_asks_the_system_store | tee "$RUNNER_TEMP/trust/before.txt"
+          grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/trust/before.txt"
+
+      - name: Tell the system to trust the root
+        timeout-minutes: 2
+        run: sudo -n security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$RUNNER_TEMP/trust/root.pem"
+
+      - name: Prove the client accepts the server now
+        env:
+          WSTUNNEL_TEST_SYSTEM_TRUSTS: "yes"
+        run: |
+          set -euo pipefail
+          cargo test --locked -p wstunnel --no-default-features --features ring -- --ignored --exact test_integrations::test_client_that_verifies_asks_the_system_store | tee "$RUNNER_TEMP/trust/after.txt"
+          grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/trust/after.txt"
