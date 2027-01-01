@@ -543,3 +543,63 @@ async fn test_client_that_verifies_follows_the_chain_to_a_trusted_root() {
     }
     assert!(broken.is_empty(), "claims that do not hold: {broken:#?}");
 }
+
+/// On Apple targets the system's own store decides: a client that verifies refuses a server
+/// until the system is told to trust its root, and accepts it after. A test cannot add a
+/// root to that store, so this test runs only in the job of the test workflow that does.
+/// The job names the files with the chain and the key of a server for localhost, and says
+/// whether the system trusts the root by now.
+#[cfg(target_vendor = "apple")]
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[serial]
+#[ignore = "run by the job of the test workflow that adds a root to the system's store"]
+async fn test_client_that_verifies_asks_the_system_store() {
+    use std::path::Path;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::ServerName;
+
+    let named = |variable: &str| std::env::var(variable).unwrap_or_else(|_| panic!("{variable} is not set"));
+    let chain = protocols::tls::load_certificates_from_pem(Path::new(&named("WSTUNNEL_TEST_CHAIN"))).unwrap();
+    let key = protocols::tls::load_private_key_from_file(Path::new(&named("WSTUNNEL_TEST_KEY"))).unwrap();
+    let trusted = match named("WSTUNNEL_TEST_SYSTEM_TRUSTS").as_str() {
+        "yes" => true,
+        "no" => false,
+        other => panic!("WSTUNNEL_TEST_SYSTEM_TRUSTS is {other:?}, expected yes or no"),
+    };
+
+    let acceptor = TlsAcceptor::from(Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap(),
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                // Keeps the connection open until the client goes away
+                if let Ok(mut stream) = acceptor.accept(stream).await {
+                    let _ = stream.read_to_end(&mut Vec::new()).await;
+                }
+            });
+        }
+    });
+
+    let connector = protocols::tls::tls_connector(true, vec![], true, None, None, None).unwrap();
+    let stream = TcpStream::connect(server).await.unwrap();
+    let accepted = connector
+        .connect(ServerName::try_from("localhost").unwrap(), stream)
+        .await
+        .is_ok();
+    assert_eq!(
+        accepted, trusted,
+        "the client accepts the server exactly when the system trusts its root"
+    );
+}
