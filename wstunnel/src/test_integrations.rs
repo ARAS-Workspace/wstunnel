@@ -298,3 +298,91 @@ async fn test_udp_tunnel_waits_between_refused_attempts(
         "the peer was handed out {handed_out} times in 2.5s"
     );
 }
+
+/// A client that verifies the server certificate stops at the TLS handshake when no root
+/// vouches for the server, so its upgrade request is never sent. On Apple targets the
+/// system's trust evaluation decides, and a certificate file named in SSL_CERT_FILE does
+/// not make a server trusted there.
+#[rstest]
+#[timeout(Duration::from_secs(10))]
+#[tokio::test]
+#[serial]
+async fn test_client_that_verifies_refuses_an_untrusted_server() {
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::client::TlsStream;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+
+    async fn handshake(verify: bool, server: SocketAddr) -> std::io::Result<TlsStream<TcpStream>> {
+        let connector = protocols::tls::tls_connector(verify, vec![], true, None, None, None).unwrap();
+        let stream = TcpStream::connect(server).await.unwrap();
+        connector
+            .connect(ServerName::try_from("localhost").unwrap(), stream)
+            .await
+    }
+
+    // A server certificate for localhost that nobody but itself signed
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let certificate = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+        .unwrap()
+        .self_signed(&key_pair)
+        .unwrap()
+        .der()
+        .clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialized_der().to_vec()));
+    let acceptor = TlsAcceptor::from(Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key)
+            .unwrap(),
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    let server_h = tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                // Keeps the connection open until the client goes away
+                if let Ok(mut stream) = acceptor.accept(stream).await {
+                    let _ = stream.read_to_end(&mut Vec::new()).await;
+                }
+            });
+        }
+    });
+    defer! { server_h.abort(); };
+
+    assert!(handshake(false, server).await.is_ok(), "a client that does not verify connects");
+    assert!(
+        handshake(true, server).await.is_err(),
+        "a client that verifies refuses a server no root vouches for"
+    );
+
+    // The same certificate, now offered as a root through SSL_CERT_FILE
+    #[cfg(target_vendor = "apple")]
+    {
+        use base64::Engine;
+
+        let base64 = base64::engine::general_purpose::STANDARD.encode(&certificate);
+        let lines: Vec<&str> = base64
+            .as_bytes()
+            .chunks(64)
+            .map(|line| std::str::from_utf8(line).unwrap())
+            .collect();
+        let pem = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", lines.join("\n"));
+        let pem_path = std::env::temp_dir().join(format!("wstunnel-test-root-{}.pem", std::process::id()));
+        std::fs::write(&pem_path, pem).unwrap();
+        unsafe { std::env::set_var("SSL_CERT_FILE", &pem_path) };
+        defer! {
+            unsafe { std::env::remove_var("SSL_CERT_FILE") };
+            let _ = std::fs::remove_file(&pem_path);
+        };
+
+        assert!(
+            handshake(true, server).await.is_err(),
+            "on Apple targets the system decides, a certificate file does not"
+        );
+    }
+}
